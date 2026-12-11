@@ -12,6 +12,9 @@ Recursos recomendados: 1 GPU A100, 4 CPU, 16 GB RAM, 01:00:00.
 - Estudia las inserciones INTERNAS identificables, incluida su coexistencia
   con inserciones iniciales/finales; compara con vecinos alfanumericos
   NO insertados de la MISMA prediccion y controles correctos.
+- Una insercion es INTERNA solamente si quedan caracteres ALINEADOS al GT
+  a ambos lados: la posicion absoluta en el texto predicho no basta si hay
+  dos o mas inserciones consecutivas en los extremos.
 - Excluye del estudio por token los alineamientos ambiguos; no interpreta
   tokens omitidos como emisiones presentes. GT solo para diagnostico posthoc.
 
@@ -46,8 +49,10 @@ EXPECTED_BASELINE = 735
 EXPECTED_RCTC_INSERTIONS = 157
 EXPECTED_ALIGNED_INSERTIONS = 139
 EXPECTED_AMBIGUOUS = 18
-EXPECTED_ANY_INTERNAL = 26
+EXPECTED_ANY_INTERNAL = 18
 EXPECTED_ONLY_INTERNAL = 13
+EXPECTED_INTERNAL_TOKENS = 18
+EXPECTED_EDGE_RECLASSIFICATIONS = 8
 FIELDS = (
     'p_char', 'p_blank', 'entropia_ctc', 'margen_char_blank',
     'margen_top2', 'norma_feature_frm', 'dispersion_vertical_encoder',
@@ -105,19 +110,42 @@ def load_elp_references():
     return v17, history, refs
 
 
+def anchored_insertion_position(i, n, inserted):
+    """Posicion relativa al GT ALINEADO, no a los extremos de la prediccion.
+
+    p. ej., GT=AX128FT, RCTC=BAX128FTBZ: indices insertados 0, 8, 9.
+    El indice 8 NO es interno: su vecino derecho (9) tambien es insertado.
+    """
+    if not 0 <= i < n or i not in inserted:
+        raise ValueError('Indice de insercion no valido')
+    izquierda = any(j not in inserted for j in range(i))
+    derecha = any(j not in inserted for j in range(i + 1, n))
+    if izquierda and derecha:
+        return 'interna'
+    if not izquierda and derecha:
+        return 'inicial'
+    if izquierda and not derecha:
+        return 'final'
+    raise RuntimeError('Insercion sin caracteres GT alineados; revisar la etiqueta')
+
+
 def classify_one(ref):
     """Clasificacion retrospectiva; sin decisiones durante inferencia."""
     gt=ref['gt_v17'];pred=ref['rctc']
     typ=base.error_type(gt,pred)
     locations,ways = diag.unique_insertion_positions(gt,pred) if typ=='insercion_pura' else (None,0)
     if typ!='insercion_pura':
-        return {'tipo':typ,'categoria':typ,'indices':None,'num_alineamientos_hasta_2':ways,
+        return {'tipo':typ,'categoria':typ,'indices':None,'posiciones':{},
+                'num_alineamientos_hasta_2':ways,
                 'n_internas':0,'n_iniciales':0,'n_finales':0}
     if locations is None:
-        return {'tipo':typ,'categoria':'insercion_ambigua','indices':None,
+        return {'tipo':typ,'categoria':'insercion_ambigua','indices':None,'posiciones':{},
                 'num_alineamientos_hasta_2':ways,'n_internas':0,
                 'n_iniciales':0,'n_finales':0}
-    pc=Counter(diag.insertion_position(i,len(pred)) for i in locations)
+    inserted=set(locations)
+    positions={i:anchored_insertion_position(i,len(pred),inserted)
+               for i in locations}
+    pc=Counter(positions.values())
     if pc['interna']:
         cat=('solo_internas' if pc['interna']==len(locations)
              else 'internas_y_externas')
@@ -129,7 +157,7 @@ def classify_one(ref):
         cat='solo_finales'
     else:
         raise AssertionError('Clasificacion de inserciones incompatible')
-    return {'tipo':typ,'categoria':cat,'indices':locations,
+    return {'tipo':typ,'categoria':cat,'indices':locations,'posiciones':positions,
             'num_alineamientos_hasta_2':ways,'n_internas':pc['interna'],
             'n_iniciales':pc['inicial'],'n_finales':pc['final']}
 
@@ -142,11 +170,38 @@ def assert_expected_cohorts(classified):
                for x in classified.values())
     ambiguous=classes['insercion_ambigua']
     internal=classes['solo_internas']+classes['internas_y_externas']
-    if (unique,ambiguous,internal,classes['solo_internas']) != (
+    n_emisiones=sum(x['n_internas'] for x in classified.values())
+    if (unique,ambiguous,internal,classes['solo_internas'],n_emisiones) != (
         EXPECTED_ALIGNED_INSERTIONS,EXPECTED_AMBIGUOUS,
-        EXPECTED_ANY_INTERNAL,EXPECTED_ONLY_INTERNAL):
+        EXPECTED_ANY_INTERNAL,EXPECTED_ONLY_INTERNAL,EXPECTED_INTERNAL_TOKENS):
         raise RuntimeError('Cohortes internas diferentes a auditoria previa: '+str(classes))
     return classes
+
+
+def reclassified_edge_insertions(refs, classified):
+    """Auditar la taxonomia anterior basada solo en la posicion absoluta."""
+    rows=[]
+    for path in sorted(refs):
+        cls=classified[path]
+        if cls['indices'] is None:
+            continue
+        pred=refs[path]['rctc']
+        for i in cls['indices']:
+            old=diag.insertion_position(i,len(pred))
+            new=cls['posiciones'][i]
+            if old!=new:
+                rows.append({
+                    'image_path':path,'gt':refs[path]['gt_v17'],
+                    'rctc':pred,'indice_insercion':i,
+                    'caracter_insertado':pred[i],
+                    'posicion_por_indice_absoluto':old,
+                    'posicion_respecto_a_gt':new,
+                    'explicacion':'No hay caracter GT alineado a ambos lados',
+                })
+    if len(rows)!=EXPECTED_EDGE_RECLASSIFICATIONS:
+        raise RuntimeError(f'Reclasificaciones de borde: esperadas '
+                           f'{EXPECTED_EDGE_RECLASSIFICATIONS}, obtenidas {len(rows)}')
+    return rows
 
 
 def safe_float_features(features):
@@ -171,9 +226,9 @@ def compute_token_rows(path, gt, pred, runs, features, torch, cls):
             label='insercion_ambigua_sin_atribucion'
         elif cls['tipo']=='insercion_pura':
             if i in inserted:
-                label='insercion_'+diag.insertion_position(i,len(pred))
+                label='insercion_'+cls['posiciones'][i]
             else:
-                label=('vecino_de_insercion_interna' if any(abs(i-j)==1 and 0<j<len(pred)-1
+                label=('vecino_de_insercion_interna' if any(abs(i-j)==1 and cls['posiciones'].get(j)=='interna'
                            for j in inserted) else 'caracter_alineado_en_prediccion_con_insercion')
         elif cls['tipo']=='omision_pura':
             label='caracter_emitido_en_prediccion_con_omision'
@@ -207,14 +262,14 @@ def make_pairs(paths, tokens_by_path, classes, features, torch):
         tokens=tokens_by_path[path]
         inserted=set(cls['indices']);n=len(tokens)
         for i in sorted(inserted):
-            if not (0<i<n-1):
+            if cls['posiciones'][i]!='interna':
                 continue
             # Buscar el caracter correcto mas cercano a CADA LADO, aunque
             # haya otras inserciones entre medias (sin atribuir GT a omisiones).
             left=max((j for j in range(i) if j not in inserted),default=None)
             right=next((j for j in range(i+1,n) if j not in inserted),None)
             if left is None or right is None:
-                raise RuntimeError('Insercion interna sin ambos vecinos autenticos: '+path)
+                raise RuntimeError('Invariante de insercion interna sin vecinos GT: '+path)
             src=tokens[i];a=tokens[left];b=tokens[right]
             rec={'image_path':path,'gt':src['gt'],'rctc':src['rctc'],
                  'categoria_imagen':cls['categoria'],'indice_insercion':i,
@@ -237,10 +292,10 @@ def make_pairs(paths, tokens_by_path, classes, features, torch):
                 rec['delta_'+field]=(round(p-(l+r)/2,7) if None not in (p,l,r) else '')
             internal.append(rec)
             pairs.append(rec)
-    if len(internal)!=26:
-        raise RuntimeError(f'Esperadas 26 emisiones INTERNAS atribuibles, obtenidas {len(internal)}')
+    if len(internal)!=EXPECTED_INTERNAL_TOKENS:
+        raise RuntimeError(f'Esperadas {EXPECTED_INTERNAL_TOKENS} emisiones INTERNAS atribuibles, obtenidas {len(internal)}')
     if len({r['image_path'] for r in internal})!=EXPECTED_ANY_INTERNAL:
-        raise RuntimeError('Se esperaban 26 imagenes con inserciones internas inequívocas')
+        raise RuntimeError(f'Se esperaban {EXPECTED_ANY_INTERNAL} imagenes con inserciones internas inequívocas')
     return pairs
 
 
@@ -254,7 +309,7 @@ def trace_internal(paths, all_data, tokens_by_path, classes, char_to_id, feature
         tokens=tokens_by_path[path]; f=features[path]['feat']; W=len(logits)
         ins=set(cls['indices'])
         for i in sorted(ins):
-            if not 0<i<len(tokens)-1:continue
+            if cls['posiciones'][i]!='interna':continue
             source=tokens[i];t_peak=int(source['t_pico'])
             raw=source['caracter']
             if raw not in char_to_id:
@@ -401,12 +456,14 @@ def write_report(summary, classes, stats, pair_stats, german_rows, duration):
         '- Reproduccion completa del baseline GTC y RCTC contra sus CSV previos.',
         f'- Distribucion de errores RCTC: {dict(c)}.',
         '- 157 inserciones puras: 139 con alineamiento unico y 18 ambiguas.',
-        '- 26 imagenes con inserciones internas atribuibles: 13 solo internas y 13 combinadas con inserciones externas.',
+        '- 18 imagenes con inserciones realmente INTERNAS: 13 solo internas y 5 combinadas con externas.',
+        '- La clasificacion antigua basada en la posicion absoluta contabilizaba 26: se reclasificaron 8 emisiones de borde (5 de prefijo y 3 de sufijo).',
         '- Las cifras son de DESARROLLO, no un test independiente.',
         '',
         '## Interpretacion de las cohortes',
         '- La posicion de insercion se determina POSTHOC mediante el GT para diagnosticar.',
         '- Las inserciones ambiguas se mantienen en el recuento por imagen, pero NO se asignan a tokens concretos.',
+        '- La posicion interna exige caracteres alineados al GT a AMBOS lados; no basta con que el indice sea interior en la prediccion.',
         '- Los vecinos izquierdo y derecho se seleccionan en la MISMA prediccion, excluyendo otras inserciones.',
         '- Los controles correctos se observan pero no se consideran equivalentes por pais, longitud o dificultad.',
         '- Los tokens emitidos en matriculas con omisiones NO representan caracteres ausentes.',
@@ -423,7 +480,7 @@ def write_report(summary, classes, stats, pair_stats, german_rows, duration):
             doc.append(f'- {r["id"]}: {r["gt"]} -> {r["rctc"]}, {r["categoria_rctc"]}.')
     doc.extend(['','## Limitaciones y siguiente decision',
                 '- No inferir causalidad a partir de las caracteristicas seleccionadas por el GT.',
-                '- El numero de errores internos es reducido (26 imagenes); no optimizar una regla exclusivamente sobre ellos.',
+                '- El numero de errores internos es reducido (18 imagenes); no optimizar una regla exclusivamente sobre ellos.',
                 '- Investigar un mecanismo local solo si hay diferencias robustas y controlar sus efectos en aciertos europeos.',
                 '- Para seleccionar parametros usar solo desarrollo; no acceder al test LRLPR-26 reservado.',
                 f'- Tiempo de ejecucion: {duration:.1f} segundos.', ''])
@@ -449,7 +506,10 @@ def main():
     v17,historical,refs=load_elp_references()
     classes={path:classify_one(ref) for path,ref in refs.items()}
     counts=assert_expected_cohorts(classes)
+    reclassified=reclassified_edge_insertions(refs,classes)
     print('[COHORTES]',dict(counts),flush=True)
+    print('[TAXONOMIA] 18 inserciones realmente internas; '
+          '8 emisiones reclasificadas de internas a borde',flush=True)
     OUT.mkdir(parents=True,exist_ok=True)
     recog,(_,smtr),torch=base.load_model()
     gtc,rctc,decoder=diag.load_ctc_decoder_and_modules(recog)
@@ -518,6 +578,7 @@ def main():
     write_csv(OUT/'predicciones_clasificadas_v17.csv',image_rows,list(image_rows[0]))
     write_csv(OUT/'emisiones_ctc_encoder_frm.csv',token_rows,list(token_rows[0]))
     write_csv(OUT/'inserciones_internas_atribuibles.csv',pairs,pair_columns)
+    write_csv(OUT/'reclasificaciones_borde.csv',reclassified,list(reclassified[0]))
     write_csv(OUT/'trazas_ctc_internas.csv',traces,trace_columns)
     write_csv(OUT/'estadisticas_por_clase.csv',tstats,list(tstats[0]))
     write_csv(OUT/'comparaciones_con_vecinos.csv',pstats,list(pstats[0]))
@@ -533,6 +594,8 @@ def main():
              'categorias':dict(counts),
              'imagenes_inserciones_internas':EXPECTED_ANY_INTERNAL,
              'imagenes_solo_internas':EXPECTED_ONLY_INTERNAL,
+             'imagenes_internas_y_externas':counts['internas_y_externas'],
+             'reclasificaciones_de_interna_a_borde':len(reclassified),
              'n_emisiones_internas_atribuibles':len(pairs),
              'n_emisiones_ctc':len(token_rows),
              'n_tiempos_traza':len(traces),
@@ -548,7 +611,8 @@ def main():
         for p in sorted(x for x in OUT.rglob('*') if x.is_file()):
             z.write(p,arcname=(OUT.name+'/'+p.relative_to(OUT).as_posix()))
     print('[RESULTADOS] Reproduccion GTC+RCTC 733/733',flush=True)
-    print('[INSERCIONES] 157 puras; 139 alineadas, 18 ambiguas; 26 con insercion interna',flush=True)
+    print('[INSERCIONES] 157 puras; 139 alineadas, 18 ambiguas; '
+          '18 con insercion realmente interna (13 solo internas + 5 mixtas)',flush=True)
     print('[SALIDA]',OUT,flush=True)
     print('[ZIP]',ZIP,flush=True)
     print('[TIEMPO]',round(time.perf_counter()-started,1),'s',flush=True)
